@@ -424,9 +424,15 @@ end)
 local scriptRunning = true
 local petFarmEnabled = false
 local babyFarmEnabled = false
-local autoAdventEnabled = false
 local SelectedPetUniqueId = nil
 local activeProtectedFoodUid = nil
+
+local ADVENT_CONFIG = {
+	AdventAutoClaim = false,
+	ForceChristmasMap = false,
+	TargetDest = "MainMap!Christmas",
+	AdventCheckInterval = 0.25,
+}
 
 local areaCountdownChoices = { 0, 5, 10, 15, 20, 30 }
 local areaCountdownIndex = 3 -- defaults to 10s
@@ -479,14 +485,13 @@ local BabyFurnitureONLY = {
 	toilet = {"Toilet", "PetToilet", "ModernToilet", block = "Seat1"}
 }
 
--- --- 2026 ADVENT CALENDAR BACKGROUND CLAIMER ---
-local adventLastCheck = 0
-local adventCheckInterval = 0.25
-local adventLastAttemptedDoor = -1
-local adventWatcherConnection = nil
+-- --- 2026 ADVENT CALENDAR LOGIC ---
+local lastAdventCheck = 0
+local lastAttemptedDoor = -1
 local adventDayParagraphLabel = nil
+local latestAdventSummary = "Current Day: --\nClaim State: Idle | Dest: --"
 
-local function isAdventDoorClaimed(manager, doorId)
+local function isDoorClaimed(manager, doorId)
 	local claimed = manager and manager.rewards_claimed
 	if type(claimed) ~= "table" then
 		return false
@@ -494,82 +499,85 @@ local function isAdventDoorClaimed(manager, doorId)
 	return table.find(claimed, doorId) ~= nil or claimed[doorId] ~= nil
 end
 
-local function formatAdventDaySummary()
-	if not ClientData or type(ClientData.get) ~= "function" then
-		return "Current Advent Day: Loading..."
-	end
-	local ok, cycle, manager = pcall(function()
-		return ClientData.get("advent_calendar_cycle"), ClientData.get("winter_2026_advent_manager")
-	end)
-	if not ok or type(cycle) ~= "table" then
-		return "Current Advent Day: Not active yet"
-	end
-	local activeDoor = tonumber(cycle.identifier) or 0
-	if activeDoor < 1 or activeDoor > 25 then
-		return string.format("Current Advent Day: None (ID: %s)", tostring(cycle.identifier))
-	end
-	local claimed = isAdventDoorClaimed(manager, activeDoor)
-	return string.format("Current Advent Day: Day %d / 25 (%s)", activeDoor, claimed and "Claimed" or "Ready to Claim")
-end
-
-local function refreshAdventDayParagraph()
+local function setAdventParagraphText(dayText, claimText, destText)
+	latestAdventSummary = string.format(
+		"Current Day: %s\nClaim State: %s | Dest: %s",
+		tostring(dayText),
+		tostring(claimText),
+		tostring(destText)
+	)
 	pcall(function()
 		if adventDayParagraphLabel and adventDayParagraphLabel.Parent then
-			adventDayParagraphLabel.Text = formatAdventDaySummary()
+			adventDayParagraphLabel.Text = latestAdventSummary
 		end
 	end)
 end
 
-local function startAdventEnforcer()
-	if adventWatcherConnection then return end
-	print("--- [2026 ADVENT BACKGROUND CLAIM ACTIVE] ---")
-	adventLastAttemptedDoor = -1
-	adventWatcherConnection = RunService.Heartbeat:Connect(function()
-		if not scriptRunning or not autoAdventEnabled then return end
-		local nowClock = os.clock()
-		if nowClock - adventLastCheck < adventCheckInterval then
+local function enforceDestination(destId)
+	if not ADVENT_CONFIG.ForceChristmasMap then
+		return
+	end
+	if destId == "housing" and InteriorsM and type(InteriorsM.enter_smooth) == "function" then
+		pcall(function()
+			InteriorsM.enter_smooth(ADVENT_CONFIG.TargetDest, "MainDoor", {})
+		end)
+	end
+end
+
+local function stepAdventEnforcer()
+	if not ClientData or type(ClientData.get) ~= "function" then
+		setAdventParagraphText("--", "ClientData Missing", "--")
+		return
+	end
+
+	local ok, err = pcall(function()
+		local destId = tostring(ClientData.get("full_destination_id") or "Unknown")
+		enforceDestination(destId)
+
+		local cycle = ClientData.get("advent_calendar_cycle")
+		local manager = ClientData.get("winter_2026_advent_manager")
+
+		if type(cycle) ~= "table" then
+			setAdventParagraphText("None", "No Cycle", destId)
 			return
 		end
-		adventLastCheck = nowClock
 
-		pcall(function()
-			refreshAdventDayParagraph()
+		local activeDoor = tonumber(cycle.identifier) or 0
+		if activeDoor < 1 or activeDoor > 25 then
+			setAdventParagraphText(tostring(activeDoor), "Out of Range", destId)
+			return
+		end
 
-			local cycle = ClientData.get("advent_calendar_cycle")
-			local manager = ClientData.get("winter_2026_advent_manager")
-			if type(cycle) ~= "table" then
-				return
+		local claimed = isDoorClaimed(manager, activeDoor)
+		local claimStatusText = claimed and "Claimed" or "Unclaimed"
+
+		if ADVENT_CONFIG.AdventAutoClaim and not claimed and lastAttemptedDoor ~= activeDoor then
+			lastAttemptedDoor = activeDoor
+			claimStatusText = "Claiming..."
+
+			local invokeOk, result = pcall(function()
+				local remote = Router and Router.get("WinterEventAPI/AdventCalendarTryTakeReward")
+				return remote and remote:InvokeServer(activeDoor)
+			end)
+
+			if invokeOk then
+				claimStatusText = "Claimed"
+				print("[+] CLAIM INVOKED FOR DOOR " .. activeDoor .. " | Response: " .. tostring(result))
+			else
+				claimStatusText = "Retry Needed"
+				warn("[-] CLAIM FAILED: " .. tostring(result))
+				lastAttemptedDoor = -1
 			end
+		elseif not ADVENT_CONFIG.AdventAutoClaim then
+			claimStatusText = claimed and "Claimed" or "Paused"
+		end
 
-			local activeDoor = tonumber(cycle.identifier) or 0
-			if activeDoor < 1 or activeDoor > 25 then
-				return
-			end
-
-			if not isAdventDoorClaimed(manager, activeDoor) and adventLastAttemptedDoor ~= activeDoor then
-				adventLastAttemptedDoor = activeDoor
-				print("[Advent Background] Claiming active door: " .. activeDoor)
-
-				local ok, result = safeInvokeRemote(RouterClient, "WinterEventAPI/AdventCalendarTryTakeReward", activeDoor)
-
-				if ok then
-					print("[+] CLAIM INVOKED FOR DOOR " .. activeDoor .. " | Response: " .. tostring(result))
-					refreshAdventDayParagraph()
-				else
-					warn("[-] CLAIM FAILED: " .. tostring(result))
-					adventLastAttemptedDoor = -1
-				end
-			end
-		end)
+		setAdventParagraphText("Day " .. tostring(activeDoor), claimStatusText, destId)
 	end)
-end
 
-local function stopAdventEnforcer()
-	if adventWatcherConnection then
-		pcall(function() adventWatcherConnection:Disconnect() end)
-		adventWatcherConnection = nil
+	if not ok then
+		warn("[AdventEnforcer] Loop error:", err)
 	end
-	adventLastAttemptedDoor = -1
 end
 
 -- --- NOTIFICATION COUNTDOWN UI (AFTER TELEPORT TO BEACH PARTY / CAMPING / BORED) ---
@@ -1431,10 +1439,9 @@ local function stepAutoLure()
 	end
 end
 
-local eventTabRefreshAccum = 0
-
 RunService.Heartbeat:Connect(function(dt)
 	if not scriptRunning then return end
+	local nowClock = os.clock()
 
 	accumAFK += dt
 	if accumAFK >= 120 then
@@ -1449,18 +1456,17 @@ RunService.Heartbeat:Connect(function(dt)
 		end)
 	end
 
-	eventTabRefreshAccum += dt
-	if eventTabRefreshAccum >= 1.0 then
-		eventTabRefreshAccum = 0
-		refreshAdventDayParagraph()
-	end
-
 	if LURE_CONFIG.AutoLureEnabled then
 		lureAccum += dt
 		if lureAccum >= LURE_CONFIG.PollInterval then
 			lureAccum = 0
 			stepAutoLure()
 		end
+	end
+
+	if (nowClock - lastAdventCheck) >= ADVENT_CONFIG.AdventCheckInterval then
+		lastAdventCheck = nowClock
+		stepAdventEnforcer()
 	end
 end)
 
@@ -3047,7 +3053,8 @@ local function terminateSystem()
 	scriptRunning = false
 	petFarmEnabled = false
 	babyFarmEnabled = false
-	autoAdventEnabled = false
+	ADVENT_CONFIG.AdventAutoClaim = false
+	ADVENT_CONFIG.ForceChristmasMap = false
 	LURE_CONFIG.AutoLureEnabled = false
 	isProcessingTask = false
 	taskStartedClock = 0
@@ -3056,7 +3063,6 @@ local function terminateSystem()
 	completedActiveTask = false
 	activeProtectedFoodUid = nil
 	envRoot._IceHubAilmentsActive = false
-	stopAdventEnforcer()
 	EquipManager.stopLoop()
 	if antiAfkCon then
 		pcall(function() antiAfkCon:Disconnect() end)
@@ -3298,7 +3304,7 @@ local function selectTab(name)
 		navStrokes[tabName].Enabled = active
 	end
 	if name == "Event" then
-		refreshAdventDayParagraph()
+		stepAdventEnforcer()
 	end
 end
 
@@ -3680,16 +3686,16 @@ end)
 
 -- Populate Event tab
 local eventPage = pages["Event"]
-createSectionBanner(eventPage, "Winter 2026 Advent", 1)
-adventDayParagraphLabel = createParagraphCard(eventPage, formatAdventDaySummary(), 2, C_WHITE)
-createCircleToggle(eventPage, "Auto Advent Calendar", 3, false, function(state)
-	autoAdventEnabled = state
-	print("[2026 Advent Background Claim]:", autoAdventEnabled and "ENABLED" or "DISABLED")
-	if autoAdventEnabled then
-		startAdventEnforcer()
-	else
-		stopAdventEnforcer()
-	end
+createSectionBanner(eventPage, "2026 Advent Calendar", 1)
+adventDayParagraphLabel = createParagraphCard(eventPage, latestAdventSummary, 2, C_WHITE)
+createCircleToggle(eventPage, "Advent Auto-Claim", 3, false, function(state)
+	ADVENT_CONFIG.AdventAutoClaim = state
+	lastAttemptedDoor = -1
+	print("[2026 Advent Auto-Claim]:", state and "ENABLED" or "DISABLED")
+end)
+createCircleToggle(eventPage, "Force Christmas Map", 4, false, function(state)
+	ADVENT_CONFIG.ForceChristmasMap = state
+	print("[2026 Force Christmas Map]:", state and "ENABLED" or "DISABLED")
 end)
 
 -- Populate Info tab
