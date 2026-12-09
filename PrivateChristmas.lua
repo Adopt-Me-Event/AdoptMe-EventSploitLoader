@@ -2954,18 +2954,6 @@ heartbeatConn = RunService.Heartbeat:Connect(function()
 				nextPileClaimClock = os.clock() + PILE_CLAIM_INTERVAL
 			end
 		end
-
-		if (waitingForMinigameStart or inLobbyOrIntermission) and not inGameNow and not isJoiningMinigame then
-			local joinZone = getJoinZoneTarget()
-			local _, _, hrp = getCharacterParts(LocalPlayer.Character)
-			if joinZone and hrp then
-				local targetCFrame = getCircleCFrameAndPart(joinZone)
-				if targetCFrame and (hrp.Position - targetCFrame.Position).Magnitude > 6 then
-					hrp.AssemblyLinearVelocity = Vector3.zero
-					hrp.CFrame = targetCFrame + TP_OFFSET
-				end
-			end
-		end
 	else
 		wasInGame = false
 		waitingForMinigameStart = false
